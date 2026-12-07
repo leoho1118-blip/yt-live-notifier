@@ -149,16 +149,59 @@ def decode_escaped_str(raw: str) -> str:
         return unescape(raw)
 
 
-def extract_live_video_id(html: str, final_url: str) -> str:
+async def resolve_channel_id(
+    client: httpx.AsyncClient, raw_input: str
+) -> str:
+    val = raw_input.strip()
+    if not val:
+        return ""
+    if re.fullmatch(r"UC[\w-]{20,}", val):
+        return val
+
+    base_url = normalize_channel_base_url(val)
+    if not base_url:
+        return ""
+
+    resp = await client.get(base_url, headers=HEADERS)
+    if resp.status_code != 200:
+        return ""
+
+    for pattern in [
+        r'"channelId":"(UC[\w-]{20,})"',
+        r'"externalId":"(UC[\w-]{20,})"',
+        r'https://www\.youtube\.com/channel/(UC[\w-]{20,})',
+    ]:
+        m = re.search(pattern, resp.text)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def page_matches_channel(html: str, expected_channel_id: str) -> bool:
+    if not expected_channel_id:
+        return True
+    found_ids = set(
+        re.findall(r'"(?:channelId|externalId)":"(UC[\w-]{20,})"', html)
+    )
+    if not found_ids:
+        return False
+    return expected_channel_id in found_ids
+
+
+def is_watch_live_html(html: str) -> bool:
+    if '"isUpcoming":true' in html:
+        return False
+    return '"isLive":true' in html or '"isLiveNow":true' in html
+
+
+def extract_strict_video_id(html: str, final_url: str) -> str:
     m_url = re.search(r"[?&]v=([\w-]{11})", final_url)
     if m_url:
         return m_url.group(1)
 
     for pattern in [
         r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([\w-]{11})"',
-        r'"watchEndpoint":\{"videoId":"([\w-]{11})"',
         r'"videoDetails":\{"videoId":"([\w-]{11})"',
-        r'"videoId":"([\w-]{11})"',
     ]:
         m = re.search(pattern, html)
         if m:
@@ -167,7 +210,7 @@ def extract_live_video_id(html: str, final_url: str) -> str:
 
 
 async def check_youtube_live_via_live_page(
-    client: httpx.AsyncClient, raw_channel_input: str
+    client: httpx.AsyncClient, raw_channel_input: str, expected_channel_id: str
 ) -> dict[str, str] | None:
     base_url = normalize_channel_base_url(raw_channel_input)
     if not base_url:
@@ -179,15 +222,12 @@ async def check_youtube_live_via_live_page(
         return None
 
     html = resp.text
-    is_live = (
-        '"isLive":true' in html
-        or '"isLiveNow":true' in html
-        or '"style":"LIVE"' in html
-    )
-    if not is_live:
+    if not page_matches_channel(html, expected_channel_id):
+        return None
+    if not is_watch_live_html(html):
         return None
 
-    video_id = extract_live_video_id(html, str(resp.url))
+    video_id = extract_strict_video_id(html, str(resp.url))
     if not video_id:
         return None
 
@@ -208,28 +248,8 @@ async def check_youtube_live_via_live_page(
 
 
 async def check_youtube_live_via_rss(
-    client: httpx.AsyncClient, raw_channel_input: str
+    client: httpx.AsyncClient, channel_id: str
 ) -> dict[str, str] | None:
-    val = raw_channel_input.strip()
-    channel_id = val if re.fullmatch(r"UC[\w-]{20,}", val) else ""
-
-    if not channel_id:
-        base_url = normalize_channel_base_url(val)
-        if not base_url:
-            return None
-        resp = await client.get(base_url, headers=HEADERS)
-        if resp.status_code != 200:
-            return None
-        for pattern in [
-            r'"channelId":"(UC[\w-]{20,})"',
-            r'"externalId":"(UC[\w-]{20,})"',
-            r'https://www\.youtube\.com/channel/(UC[\w-]{20,})',
-        ]:
-            m = re.search(pattern, resp.text)
-            if m:
-                channel_id = m.group(1)
-                break
-
     if not channel_id:
         return None
 
@@ -257,11 +277,7 @@ async def check_youtube_live_via_rss(
             continue
 
         html = watch_resp.text
-        if (
-            '"isLive":true' in html
-            or '"isLiveNow":true' in html
-            or '"style":"LIVE"' in html
-        ):
+        if page_matches_channel(html, channel_id) and is_watch_live_html(html):
             return {
                 "live_id": video_id,
                 "channel": (
@@ -282,10 +298,13 @@ async def check_youtube_live_via_rss(
 async def check_youtube_live(
     client: httpx.AsyncClient, raw_channel_input: str
 ) -> dict[str, str] | None:
-    live_info = await check_youtube_live_via_live_page(client, raw_channel_input)
+    channel_id = await resolve_channel_id(client, raw_channel_input)
+    live_info = await check_youtube_live_via_live_page(
+        client, raw_channel_input, channel_id
+    )
     if live_info:
         return live_info
-    return await check_youtube_live_via_rss(client, raw_channel_input)
+    return await check_youtube_live_via_rss(client, channel_id)
 
 
 async def send_discord_webhook(
