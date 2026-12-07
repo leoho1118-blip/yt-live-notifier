@@ -142,14 +142,45 @@ def normalize_channel_base_url(raw_input: str) -> str:
     return f"https://www.youtube.com/@{handle}"
 
 
-def extract_json_title(html: str, fallback: str = "直播中") -> str:
-    m = re.search(r'"title":"((?:\\.|[^"\\])+)"', html)
-    if not m:
-        return fallback
+def decode_escaped_str(raw: str) -> str:
     try:
-        return json.loads(f'"{m.group(1)}"')
+        return json.loads(f'"{raw}"')
     except Exception:
-        return unescape(m.group(1))
+        return unescape(raw)
+
+
+def extract_live_title(html: str, fallback: str = "直播中") -> str:
+    patterns = [
+        r'"videoDetails":\{.*?"title":"((?:\\.|[^"\\])+)"',
+        r'<meta name="title" content="([^"]+)"',
+        r'<meta property="og:title" content="([^"]+)"',
+        r"<title>(.*?)</title>",
+    ]
+    for pat in patterns:
+        m = re.search(pat, html, flags=re.DOTALL)
+        if m:
+            title = decode_escaped_str(m.group(1)).strip()
+            title = re.sub(r"\s*-\s*YouTube$", "", title).strip()
+            if title and title != "0":
+                return title
+    return fallback
+
+
+def extract_live_video_id(html: str, final_url: str) -> str:
+    m_url = re.search(r"[?&]v=([\w-]{11})", final_url)
+    if m_url:
+        return m_url.group(1)
+
+    for pattern in [
+        r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([\w-]{11})"',
+        r'"watchEndpoint":\{"videoId":"([\w-]{11})"',
+        r'"videoDetails":\{"videoId":"([\w-]{11})"',
+        r'"videoId":"([\w-]{11})"',
+    ]:
+        m = re.search(pattern, html)
+        if m:
+            return m.group(1)
+    return ""
 
 
 async def check_youtube_live_via_live_page(
@@ -165,32 +196,23 @@ async def check_youtube_live_via_live_page(
         return None
 
     html = resp.text
-    is_live = '"isLive":true' in html or '"isLiveNow":true' in html
+    is_live = (
+        '"isLive":true' in html
+        or '"isLiveNow":true' in html
+        or '"style":"LIVE"' in html
+    )
     if not is_live:
         return None
 
-    video_id = ""
-    for pattern in [
-        r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([\w-]{11})"',
-        r'"currentVideoEndpoint":\{"clickTrackingParams":"[^"]*","watchEndpoint":\{"videoId":"([\w-]{11})"',
-        r'"videoId":"([\w-]{11})","title":',
-    ]:
-        m = re.search(pattern, html)
-        if m:
-            video_id = m.group(1)
-            break
-
+    video_id = extract_live_video_id(html, str(resp.url))
     if not video_id:
         return None
 
-    title = extract_json_title(html, "直播中")
+    title = extract_live_title(html, "直播中")
     author_match = re.search(r'"ownerChannelName":"((?:\\.|[^"\\])+)"', html)
     channel_name = raw_channel_input.strip()
     if author_match:
-        try:
-            channel_name = json.loads(f'"{author_match.group(1)}"')
-        except Exception:
-            channel_name = unescape(author_match.group(1))
+        channel_name = decode_escaped_str(author_match.group(1))
 
     return {
         "live_id": video_id,
@@ -254,7 +276,11 @@ async def check_youtube_live_via_rss(
             continue
 
         html = watch_resp.text
-        if '"isLive":true' in html or '"isLiveNow":true' in html:
+        if (
+            '"isLive":true' in html
+            or '"isLiveNow":true' in html
+            or '"style":"LIVE"' in html
+        ):
             fallback_title = (
                 title_el.text if title_el is not None and title_el.text else "直播中"
             )
@@ -265,7 +291,7 @@ async def check_youtube_live_via_rss(
                     if author_el is not None and author_el.text
                     else channel_id
                 ),
-                "title": extract_json_title(html, fallback_title),
+                "title": extract_live_title(html, fallback_title),
                 "game": "YouTube Live",
                 "url": watch_url,
                 "platform": "YouTube",
@@ -321,6 +347,8 @@ async def run_check_once(
             webhook_url = ch.get("webhook_url", "").strip()
             name = ch.get("name") or target_id or "未命名頻道"
             if not target_id or not webhook_url:
+                msg = f"[略過] {name}：缺少頻道 ID/網址或 Webhook URL"
+                logs.append(msg)
                 continue
 
             try:
@@ -350,7 +378,7 @@ async def run_check_once(
                 if ok:
                     ch["last_notified_id"] = info["live_id"]
                     changed = True
-                    msg = f"[已自動通知] {name} -> {info['title']}"
+                    msg = f"[已自動通知] {name} -> {info['title']} ({info['live_id']})"
                     print(msg)
                     logs.append(msg)
                 else:
