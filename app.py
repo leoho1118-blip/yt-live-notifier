@@ -307,6 +307,22 @@ async def check_youtube_live(
     return await check_youtube_live_via_rss(client, channel_id)
 
 
+def parse_retry_after(resp: httpx.Response) -> float:
+    retry_header = resp.headers.get("Retry-After")
+    if retry_header:
+        try:
+            return max(1.0, min(30.0, float(retry_header)))
+        except ValueError:
+            pass
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and "retry_after" in data:
+            return max(1.0, min(30.0, float(data["retry_after"])))
+    except Exception:
+        pass
+    return 5.0
+
+
 async def send_discord_webhook(
     webhook_url: str, tpl: dict[str, Any], ctx: dict[str, str]
 ) -> bool:
@@ -317,15 +333,9 @@ async def send_discord_webhook(
     embed: dict[str, Any] = {
         "color": safe_int(tpl.get("embed_color", 15158332), 15158332),
     }
-    raw_title = render_template(tpl.get("embed_title", ""), ctx).strip()
-    if raw_title:
-        embed["title"] = raw_title
-
     raw_desc = render_template(tpl.get("embed_description", ""), ctx).strip()
     if raw_desc:
         embed["description"] = raw_desc
-        if ctx.get("url"):
-            embed["url"] = ctx["url"]
 
     if tpl.get("show_thumbnail", True) and ctx.get("thumbnail"):
         embed["thumbnail"] = {"url": ctx["thumbnail"]}
@@ -334,18 +344,25 @@ async def send_discord_webhook(
     raw_content = render_template(tpl.get("content", ""), ctx).strip()
     if raw_content:
         payload["content"] = raw_content
-    if len(embed) > 1:
+    if "description" in embed or "thumbnail" in embed:
         payload["embeds"] = [embed]
 
     if not payload:
         payload["content"] = f"**{ctx.get('channel') or '頻道'}** 開台啦！"
 
     async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(clean_url, json=payload)
-        if resp.status_code in (200, 204):
-            return True
-        print(f"[Discord Webhook 錯誤] HTTP {resp.status_code}: {resp.text}")
-        return False
+        for attempt in range(2):
+            resp = await client.post(clean_url, json=payload)
+            if resp.status_code in (200, 204):
+                return True
+            if resp.status_code == 429 and attempt == 0:
+                wait_sec = parse_retry_after(resp)
+                print(f"[Discord Webhook 429 限流] {wait_sec} 秒後重試...")
+                await asyncio.sleep(wait_sec)
+                continue
+            print(f"[Discord Webhook 錯誤] HTTP {resp.status_code}: {resp.text}")
+            return False
+    return False
 
 
 async def run_check_once(
