@@ -20,7 +20,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "poll_interval": 20,
     "template": {
         "content": "@everyone **{channel}** 開台啦！",
-        "embed_title": "",
+        "embed_title": "{title}",
         "embed_description": "平台：{platform}\n[前往直播間]({url})",
         "embed_color": 15158332,
         "show_thumbnail": True,
@@ -142,66 +142,26 @@ def normalize_channel_base_url(raw_input: str) -> str:
     return f"https://www.youtube.com/@{handle}"
 
 
-def decode_escaped_str(raw: str) -> str:
+def extract_json_title(html: str, fallback: str = "直播中") -> str:
+    m = re.search(r'"title":"((?:\\.|[^"\\])+)"', html)
+    if not m:
+        return fallback
     try:
-        return json.loads(f'"{raw}"')
+        return json.loads(f'"{m.group(1)}"')
     except Exception:
-        return unescape(raw)
+        return unescape(m.group(1))
 
 
-async def resolve_channel_id(
-    client: httpx.AsyncClient, raw_input: str
-) -> str:
-    val = raw_input.strip()
-    if not val:
-        return ""
-    if re.fullmatch(r"UC[\w-]{20,}", val):
-        return val
-
-    base_url = normalize_channel_base_url(val)
-    if not base_url:
-        return ""
-
-    resp = await client.get(base_url, headers=HEADERS)
-    if resp.status_code != 200:
-        return ""
-
-    for pattern in [
-        r'"channelId":"(UC[\w-]{20,})"',
-        r'"externalId":"(UC[\w-]{20,})"',
-        r'https://www\.youtube\.com/channel/(UC[\w-]{20,})',
-    ]:
-        m = re.search(pattern, resp.text)
-        if m:
-            return m.group(1)
-    return ""
-
-
-def page_matches_channel(html: str, expected_channel_id: str) -> bool:
-    if not expected_channel_id:
-        return True
-    found_ids = set(
-        re.findall(r'"(?:channelId|externalId)":"(UC[\w-]{20,})"', html)
-    )
-    if not found_ids:
-        return False
-    return expected_channel_id in found_ids
-
-
-def is_watch_live_html(html: str) -> bool:
-    if '"isUpcoming":true' in html:
-        return False
-    return '"isLive":true' in html or '"isLiveNow":true' in html
-
-
-def extract_strict_video_id(html: str, final_url: str) -> str:
+def extract_live_video_id(html: str, final_url: str) -> str:
     m_url = re.search(r"[?&]v=([\w-]{11})", final_url)
     if m_url:
         return m_url.group(1)
 
     for pattern in [
         r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([\w-]{11})"',
+        r'"watchEndpoint":\{"videoId":"([\w-]{11})"',
         r'"videoDetails":\{"videoId":"([\w-]{11})"',
+        r'"videoId":"([\w-]{11})"',
     ]:
         m = re.search(pattern, html)
         if m:
@@ -210,7 +170,7 @@ def extract_strict_video_id(html: str, final_url: str) -> str:
 
 
 async def check_youtube_live_via_live_page(
-    client: httpx.AsyncClient, raw_channel_input: str, expected_channel_id: str
+    client: httpx.AsyncClient, raw_channel_input: str
 ) -> dict[str, str] | None:
     base_url = normalize_channel_base_url(raw_channel_input)
     if not base_url:
@@ -222,24 +182,31 @@ async def check_youtube_live_via_live_page(
         return None
 
     html = resp.text
-    if not page_matches_channel(html, expected_channel_id):
-        return None
-    if not is_watch_live_html(html):
+    is_live = (
+        '"isLive":true' in html
+        or '"isLiveNow":true' in html
+        or '"style":"LIVE"' in html
+    )
+    if not is_live:
         return None
 
-    video_id = extract_strict_video_id(html, str(resp.url))
+    video_id = extract_live_video_id(html, str(resp.url))
     if not video_id:
         return None
 
+    title = extract_json_title(html, "直播中")
     author_match = re.search(r'"ownerChannelName":"((?:\\.|[^"\\])+)"', html)
     channel_name = raw_channel_input.strip()
     if author_match:
-        channel_name = decode_escaped_str(author_match.group(1))
+        try:
+            channel_name = json.loads(f'"{author_match.group(1)}"')
+        except Exception:
+            channel_name = unescape(author_match.group(1))
 
     return {
         "live_id": video_id,
         "channel": channel_name,
-        "title": "",
+        "title": title,
         "game": "YouTube Live",
         "url": f"https://www.youtube.com/watch?v={video_id}",
         "platform": "YouTube",
@@ -248,8 +215,28 @@ async def check_youtube_live_via_live_page(
 
 
 async def check_youtube_live_via_rss(
-    client: httpx.AsyncClient, channel_id: str
+    client: httpx.AsyncClient, raw_channel_input: str
 ) -> dict[str, str] | None:
+    val = raw_channel_input.strip()
+    channel_id = val if re.fullmatch(r"UC[\w-]{20,}", val) else ""
+
+    if not channel_id:
+        base_url = normalize_channel_base_url(val)
+        if not base_url:
+            return None
+        resp = await client.get(base_url, headers=HEADERS)
+        if resp.status_code != 200:
+            return None
+        for pattern in [
+            r'"channelId":"(UC[\w-]{20,})"',
+            r'"externalId":"(UC[\w-]{20,})"',
+            r'https://www\.youtube\.com/channel/(UC[\w-]{20,})',
+        ]:
+            m = re.search(pattern, resp.text)
+            if m:
+                channel_id = m.group(1)
+                break
+
     if not channel_id:
         return None
 
@@ -266,6 +253,7 @@ async def check_youtube_live_via_rss(
 
     for entry in root.findall("atom:entry", ns)[:3]:
         vid_el = entry.find("yt:videoId", ns)
+        title_el = entry.find("atom:title", ns)
         author_el = entry.find("atom:author/atom:name", ns)
         if vid_el is None or not vid_el.text:
             continue
@@ -277,7 +265,14 @@ async def check_youtube_live_via_rss(
             continue
 
         html = watch_resp.text
-        if page_matches_channel(html, channel_id) and is_watch_live_html(html):
+        if (
+            '"isLive":true' in html
+            or '"isLiveNow":true' in html
+            or '"style":"LIVE"' in html
+        ):
+            fallback_title = (
+                title_el.text if title_el is not None and title_el.text else "直播中"
+            )
             return {
                 "live_id": video_id,
                 "channel": (
@@ -285,7 +280,7 @@ async def check_youtube_live_via_rss(
                     if author_el is not None and author_el.text
                     else channel_id
                 ),
-                "title": "",
+                "title": extract_json_title(html, fallback_title),
                 "game": "YouTube Live",
                 "url": watch_url,
                 "platform": "YouTube",
@@ -298,71 +293,35 @@ async def check_youtube_live_via_rss(
 async def check_youtube_live(
     client: httpx.AsyncClient, raw_channel_input: str
 ) -> dict[str, str] | None:
-    channel_id = await resolve_channel_id(client, raw_channel_input)
-    live_info = await check_youtube_live_via_live_page(
-        client, raw_channel_input, channel_id
-    )
+    live_info = await check_youtube_live_via_live_page(client, raw_channel_input)
     if live_info:
         return live_info
-    return await check_youtube_live_via_rss(client, channel_id)
-
-
-def parse_retry_after(resp: httpx.Response) -> float:
-    retry_header = resp.headers.get("Retry-After")
-    if retry_header:
-        try:
-            return max(1.0, min(30.0, float(retry_header)))
-        except ValueError:
-            pass
-    try:
-        data = resp.json()
-        if isinstance(data, dict) and "retry_after" in data:
-            return max(1.0, min(30.0, float(data["retry_after"])))
-    except Exception:
-        pass
-    return 5.0
+    return await check_youtube_live_via_rss(client, raw_channel_input)
 
 
 async def send_discord_webhook(
     webhook_url: str, tpl: dict[str, Any], ctx: dict[str, str]
 ) -> bool:
-    clean_url = webhook_url.strip()
-    if not clean_url:
+    if not webhook_url:
         return False
 
     embed: dict[str, Any] = {
+        "title": render_template(tpl.get("embed_title", ""), ctx),
+        "description": render_template(tpl.get("embed_description", ""), ctx),
         "color": safe_int(tpl.get("embed_color", 15158332), 15158332),
+        "url": ctx.get("url") or None,
     }
-    raw_desc = render_template(tpl.get("embed_description", ""), ctx).strip()
-    if raw_desc:
-        embed["description"] = raw_desc
-
     if tpl.get("show_thumbnail", True) and ctx.get("thumbnail"):
         embed["thumbnail"] = {"url": ctx["thumbnail"]}
 
-    payload: dict[str, Any] = {}
-    raw_content = render_template(tpl.get("content", ""), ctx).strip()
-    if raw_content:
-        payload["content"] = raw_content
-    if "description" in embed or "thumbnail" in embed:
-        payload["embeds"] = [embed]
-
-    if not payload:
-        payload["content"] = f"**{ctx.get('channel') or '頻道'}** 開台啦！"
+    payload = {
+        "content": render_template(tpl.get("content", ""), ctx),
+        "embeds": [embed],
+    }
 
     async with httpx.AsyncClient(timeout=15.0) as client:
-        for attempt in range(2):
-            resp = await client.post(clean_url, json=payload)
-            if resp.status_code in (200, 204):
-                return True
-            if resp.status_code == 429 and attempt == 0:
-                wait_sec = parse_retry_after(resp)
-                print(f"[Discord Webhook 429 限流] {wait_sec} 秒後重試...")
-                await asyncio.sleep(wait_sec)
-                continue
-            print(f"[Discord Webhook 錯誤] HTTP {resp.status_code}: {resp.text}")
-            return False
-    return False
+        resp = await client.post(webhook_url, json=payload)
+        return resp.status_code in (200, 204)
 
 
 async def run_check_once(
@@ -398,7 +357,7 @@ async def run_check_once(
             if info["live_id"] != ch.get("last_notified_id"):
                 ctx = {
                     "channel": ch.get("name") or info["channel"],
-                    "title": "",
+                    "title": info["title"],
                     "game": info["game"],
                     "url": info["url"],
                     "platform": info["platform"],
@@ -408,7 +367,7 @@ async def run_check_once(
                 if ok:
                     ch["last_notified_id"] = info["live_id"]
                     changed = True
-                    msg = f"[已自動通知] {name} ({info['live_id']})"
+                    msg = f"[已自動通知] {name} -> {info['title']} ({info['live_id']})"
                     print(msg)
                     logs.append(msg)
                 else:
@@ -514,7 +473,7 @@ async def test_webhook(request: Request):
     tpl = body.get("template", {})
     sample_ctx = {
         "channel": body.get("channel_name") or "我的 YT 頻道",
-        "title": "",
+        "title": "【測試】YouTube 直播開台通知",
         "game": "YouTube Live",
         "url": "https://www.youtube.com",
         "platform": "YouTube",
