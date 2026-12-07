@@ -196,7 +196,6 @@ def page_matches_channel(html: str, expected_channel_id: str) -> bool:
     return (
         f'"channelId":"{expected_channel_id}"' in html
         or f'"externalId":"{expected_channel_id}"' in html
-        or expected_channel_id in html
     )
 
 
@@ -225,42 +224,129 @@ def extract_strict_video_id(html: str, final_url: str) -> str:
     return ""
 
 
-def find_live_id_near_watching(html: str) -> str:
-    marker = "正在觀看"
-    pos = 0
-    while True:
-        idx = html.find(marker, pos)
-        if idx == -1:
-            break
+def extract_json_object_from_html(html: str, marker: str) -> dict[str, Any] | None:
+    idx = html.find(marker)
+    if idx == -1:
+        return None
+    brace_start = html.find("{", idx)
+    if brace_start == -1:
+        return None
+    try:
+        decoder = json.JSONDecoder()
+        obj, _ = decoder.raw_decode(html, brace_start)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        return None
+    return None
 
-        start = max(0, idx - 12000)
-        end = min(len(html), idx + 4000)
-        chunk = html[start:end]
 
-        is_upcoming = (
-            '"upcomingEventData"' in chunk
-            or "即將推出" in chunk
-            or "首播時間" in chunk
-        )
-        if not is_upcoming:
-            marker_in_chunk = idx - start
-            candidates: list[tuple[int, str]] = []
-            for pat in [
-                r'"videoId"\s*:\s*"([\w-]{11})"',
-                r"watch\?v=([\w-]{11})",
-                r"\\/watch\\/?\?v=([\w-]{11})",
-            ]:
-                for m in re.finditer(pat, chunk):
-                    candidates.append((m.start(), m.group(1)))
+def is_live_video_renderer(vr: dict[str, Any], target_channel_id: str) -> str:
+    vid = str(vr.get("videoId", "")).strip()
+    if not re.fullmatch(r"[\w-]{11}", vid):
+        return ""
 
-            before = [vid for p, vid in candidates if p < marker_in_chunk]
-            if before:
-                return before[-1]
-            if candidates:
-                return candidates[0][1]
+    if "upcomingEventData" in vr:
+        return ""
 
-        pos = idx + len(marker)
+    serialized = json.dumps(vr, ensure_ascii=False)
+    if "即將推出" in serialized or "首播時間" in serialized:
+        return ""
+
+    # 嚴格排除任何指向其他頻道 ID 的影片卡片
+    if target_channel_id:
+        other_channels = [
+            cid
+            for cid in re.findall(r'"browseId"\s*:\s*"(UC[\w-]{20,})"', serialized)
+            if cid != target_channel_id
+        ]
+        if other_channels:
+            return ""
+
+    has_live_marker = (
+        "正在觀看" in serialized
+        or '"style":"LIVE"' in serialized
+        or '"iconType":"LIVE"' in serialized
+    )
+    if has_live_marker:
+        return vid
     return ""
+
+
+def search_own_channel_live_in_data(
+    node: Any, target_channel_id: str, in_own_section: bool = False
+) -> str:
+    if isinstance(node, dict):
+        # 1. 頻道首頁置頂/精選直播區塊（專屬該頻道）
+        if "channelFeaturedContentRenderer" in node:
+            res = search_own_channel_live_in_data(
+                node["channelFeaturedContentRenderer"], target_channel_id, True
+            )
+            if res:
+                return res
+
+        # 2. 頻道「直播」分頁（/streams）的專屬影片網格
+        if "richGridRenderer" in node:
+            res = search_own_channel_live_in_data(
+                node["richGridRenderer"], target_channel_id, True
+            )
+            if res:
+                return res
+
+        # 僅在確認屬於頻道自己的區塊內檢查 videoRenderer
+        if in_own_section and "videoRenderer" in node and isinstance(node["videoRenderer"], dict):
+            vid = is_live_video_renderer(node["videoRenderer"], target_channel_id)
+            if vid:
+                return vid
+
+        # 明確跳過推薦清單與側邊欄推薦
+        skip_keys = {
+            "horizontalCardListRenderer",
+            "shelfRenderer",
+            "reelShelfRenderer",
+            "secondaryResults",
+        }
+        for k, v in node.items():
+            if k in skip_keys:
+                continue
+            res = search_own_channel_live_in_data(v, target_channel_id, in_own_section)
+            if res:
+                return res
+
+    elif isinstance(node, list):
+        for item in node:
+            res = search_own_channel_live_in_data(item, target_channel_id, in_own_section)
+            if res:
+                return res
+
+    return ""
+
+
+def find_own_live_id_from_channel_html(html: str, target_channel_id: str) -> str:
+    data = extract_json_object_from_html(html, "var ytInitialData =")
+    if not data:
+        data = extract_json_object_from_html(html, 'window["ytInitialData"] =')
+    if not data:
+        return ""
+    return search_own_channel_live_in_data(data, target_channel_id, False)
+
+
+async def verify_video_belongs_to_channel(
+    client: httpx.AsyncClient, video_id: str, expected_channel_id: str
+) -> bool:
+    if not video_id or not expected_channel_id:
+        return False
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    resp = await client.get(watch_url, headers=HEADERS)
+    if resp.status_code != 200:
+        return False
+    html = resp.text
+    owner_match = re.search(
+        r'"videoDetails":\{.*?"channelId":"(UC[\w-]{20,})"', html, re.DOTALL
+    )
+    if not owner_match:
+        return False
+    return owner_match.group(1) == expected_channel_id and is_watch_live_html(html)
 
 
 def build_live_payload(video_id: str, channel_name: str) -> dict[str, str]:
@@ -307,13 +393,17 @@ async def check_youtube_live_via_pages(
         # 情況 A：已導向 watch 播放器頁面
         if is_watch_live_html(html):
             video_id = extract_strict_video_id(html, str(resp.url))
-            if video_id:
+            if video_id and await verify_video_belongs_to_channel(
+                client, video_id, expected_channel_id
+            ):
                 return build_live_payload(video_id, channel_name)
 
-        # 情況 B：停留在頻道首頁或 /streams 分頁，從「正在觀看」卡片抓直播 ID
-        card_vid = find_live_id_near_watching(html)
-        if card_vid:
-            return build_live_payload(card_vid, channel_name)
+        # 情況 B：停留在頻道首頁或 /streams 分頁，只從該頻道自己的區塊抓直播 ID
+        own_vid = find_own_live_id_from_channel_html(html, expected_channel_id)
+        if own_vid and await verify_video_belongs_to_channel(
+            client, own_vid, expected_channel_id
+        ):
+            return build_live_payload(own_vid, channel_name)
 
     return None
 
@@ -342,13 +432,7 @@ async def check_youtube_live_via_rss(
             continue
 
         video_id = vid_el.text.strip()
-        watch_url = f"https://www.youtube.com/watch?v={video_id}"
-        watch_resp = await client.get(watch_url, headers=HEADERS)
-        if watch_resp.status_code != 200:
-            continue
-
-        html = watch_resp.text
-        if page_matches_channel(html, channel_id) and is_watch_live_html(html):
+        if await verify_video_belongs_to_channel(client, video_id, channel_id):
             ch_name = (
                 author_el.text
                 if author_el is not None and author_el.text
