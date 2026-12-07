@@ -310,29 +310,42 @@ async def check_youtube_live(
 async def send_discord_webhook(
     webhook_url: str, tpl: dict[str, Any], ctx: dict[str, str]
 ) -> bool:
-    if not webhook_url:
+    clean_url = webhook_url.strip()
+    if not clean_url:
         return False
 
     embed: dict[str, Any] = {
-        "description": render_template(tpl.get("embed_description", ""), ctx),
         "color": safe_int(tpl.get("embed_color", 15158332), 15158332),
-        "url": ctx.get("url") or None,
     }
     raw_title = render_template(tpl.get("embed_title", ""), ctx).strip()
     if raw_title:
         embed["title"] = raw_title
 
+    raw_desc = render_template(tpl.get("embed_description", ""), ctx).strip()
+    if raw_desc:
+        embed["description"] = raw_desc
+        if ctx.get("url"):
+            embed["url"] = ctx["url"]
+
     if tpl.get("show_thumbnail", True) and ctx.get("thumbnail"):
         embed["thumbnail"] = {"url": ctx["thumbnail"]}
 
-    payload = {
-        "content": render_template(tpl.get("content", ""), ctx),
-        "embeds": [embed],
-    }
+    payload: dict[str, Any] = {}
+    raw_content = render_template(tpl.get("content", ""), ctx).strip()
+    if raw_content:
+        payload["content"] = raw_content
+    if len(embed) > 1:
+        payload["embeds"] = [embed]
+
+    if not payload:
+        payload["content"] = f"**{ctx.get('channel') or '頻道'}** 開台啦！"
 
     async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(webhook_url, json=payload)
-        return resp.status_code in (200, 204)
+        resp = await client.post(clean_url, json=payload)
+        if resp.status_code in (200, 204):
+            return True
+        print(f"[Discord Webhook 錯誤] HTTP {resp.status_code}: {resp.text}")
+        return False
 
 
 async def run_check_once(
