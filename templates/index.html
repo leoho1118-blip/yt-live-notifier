@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YouTube 直播自動通知設定後台</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; background: #1e1f22; color: #f2f3f5; }
+    h1, h2 { margin-top: 0; }
+    .card { background: #2b2d31; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.25rem; }
+    label { display: block; margin-top: 0.75rem; font-size: 0.9rem; color: #dbdee1; }
+    input[type="text"], input[type="number"], textarea { width: 100%; box-sizing: border-box; margin-top: 0.25rem; padding: 0.5rem; border-radius: 4px; border: 1px solid #3f4147; background: #1e1f22; color: #fff; }
+    textarea { min-height: 70px; }
+    .checkbox-row { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.75rem; }
+    .checkbox-row input { width: auto; margin: 0; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; }
+    .channel-item { border: 1px solid #3f4147; border-radius: 6px; padding: 0.75rem; margin-top: 0.75rem; background: #232428; }
+    button { margin-top: 0.75rem; padding: 0.55rem 1rem; border: none; border-radius: 4px; cursor: pointer; font-weight: 600; background: #5865f2; color: #fff; }
+    button.secondary { background: #4e5058; margin-left: 0.5rem; }
+    button.danger { background: #da373c; }
+    .hint { font-size: 0.8rem; color: #949ba4; margin-top: 0.25rem; }
+    #status { display: block; margin-top: 0.75rem; font-size: 0.9rem; color: #23a55a; white-space: pre-line; }
+  </style>
+</head>
+<body>
+  <h1>YouTube 直播自動通知設定後台</h1>
+
+  <div class="card">
+    <h2>自動檢查設定</h2>
+    <div class="hint">程式在背景持續自動輪詢；建議設 15～30 秒，太短容易被 YouTube 限制請求。</div>
+    <label>自動檢查間隔（秒，最低 15）
+      <input type="number" id="poll_interval" min="15" value="20" />
+    </label>
+  </div>
+
+  <div class="card">
+    <h2>發文格式模板</h2>
+    <div class="hint">可用變數：<code>{channel}</code>、<code>{title}</code>、<code>{url}</code>、<code>{platform}</code>；標記身分組可用 <code>&lt;@&amp;身分組ID&gt;</code></div>
+    <label>一般訊息內容（Content）
+      <textarea id="tpl_content"></textarea>
+    </label>
+    <div class="row">
+      <div>
+        <label>Embed 標題
+          <input type="text" id="tpl_embed_title" />
+        </label>
+      </div>
+      <div>
+        <label>Embed 顏色（十進位，例如 15158332 為紅色）
+          <input type="number" id="tpl_embed_color" />
+        </label>
+      </div>
+    </div>
+    <label>Embed 說明（支援 Markdown 連結）
+      <textarea id="tpl_embed_description"></textarea>
+    </label>
+    <div class="checkbox-row">
+      <input type="checkbox" id="tpl_show_thumbnail" checked />
+      <label for="tpl_show_thumbnail" style="margin: 0;">顯示影片縮圖</label>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>追蹤 YouTube 頻道清單</h2>
+    <div class="hint">「頻道 ID / @handle / 網址」可填 <code>UC...</code>、<code>@handle</code> 或完整頻道網址</div>
+    <div id="channels_list"></div>
+    <button type="button" class="secondary" onclick="addChannel()">+ 新增頻道</button>
+  </div>
+
+  <div>
+    <button type="button" onclick="saveConfig()">儲存設定</button>
+    <button type="button" class="secondary" onclick="checkNow()">立即檢查一次</button>
+    <button type="button" class="secondary" onclick="sendTest()">用第一個頻道 Webhook 發送測試</button>
+    <span id="status"></span>
+  </div>
+
+  <script>
+    function addChannel(ch = {}) {
+      const div = document.createElement("div");
+      div.className = "channel-item";
+      div.innerHTML = `
+        <div class="row">
+          <div><label>顯示名稱 <input type="text" class="ch-name" value="${ch.name || ""}" /></label></div>
+          <div><label>頻道 ID / @handle / 網址 <input type="text" class="ch-target" value="${ch.target_id || ""}" /></label></div>
+        </div>
+        <label>Discord Webhook URL <input type="text" class="ch-webhook" value="${ch.webhook_url || ""}" /></label>
+        <div class="row">
+          <div><label>已通知直播 ID（留空可重新觸發通知） <input type="text" class="ch-last-id" value="${ch.last_notified_id || ""}" /></label></div>
+        </div>
+        <button type="button" class="danger" onclick="this.parentElement.remove()">移除此頻道</button>
+      `;
+      document.getElementById("channels_list").appendChild(div);
+    }
+
+    async function loadConfig() {
+      const res = await fetch("/api/config");
+      const data = await res.json();
+      document.getElementById("poll_interval").value = data.poll_interval ?? 20;
+      document.getElementById("tpl_content").value = data.template?.content ?? "";
+      document.getElementById("tpl_embed_title").value = data.template?.embed_title ?? "";
+      document.getElementById("tpl_embed_description").value = data.template?.embed_description ?? "";
+      document.getElementById("tpl_embed_color").value = data.template?.embed_color ?? 15158332;
+      document.getElementById("tpl_show_thumbnail").checked = data.template?.show_thumbnail ?? true;
+
+      const list = document.getElementById("channels_list");
+      list.innerHTML = "";
+      (data.channels || []).forEach(addChannel);
+    }
+
+    function collectConfig() {
+      const channels = [...document.querySelectorAll(".channel-item")].map(el => ({
+        name: el.querySelector(".ch-name").value.trim(),
+        target_id: el.querySelector(".ch-target").value.trim(),
+        webhook_url: el.querySelector(".ch-webhook").value.trim(),
+        last_notified_id: el.querySelector(".ch-last-id").value.trim(),
+      }));
+      return {
+        poll_interval: Number(document.getElementById("poll_interval").value || 20),
+        template: {
+          content: document.getElementById("tpl_content").value,
+          embed_title: document.getElementById("tpl_embed_title").value,
+          embed_description: document.getElementById("tpl_embed_description").value,
+          embed_color: Number(document.getElementById("tpl_embed_color").value || 15158332),
+          show_thumbnail: document.getElementById("tpl_show_thumbnail").checked,
+        },
+        channels,
+      };
+    }
+
+    async function saveConfig() {
+      const payload = collectConfig();
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("status").textContent = res.ok ? "已儲存設定！" : "儲存失敗";
+    }
+
+    async function checkNow() {
+      await saveConfig();
+      document.getElementById("status").textContent = "正在檢查 YouTube 直播狀態...";
+      const res = await fetch("/api/check-now", { method: "POST" });
+      const data = await res.json();
+      document.getElementById("status").textContent = "檢查完成：\n" + (data.logs || []).join("\n");
+    }
+
+    async function sendTest() {
+      const cfg = collectConfig();
+      const first = cfg.channels[0];
+      if (!first || !first.webhook_url) {
+        document.getElementById("status").textContent = "請先在第一個頻道填入 Webhook URL";
+        return;
+      }
+      const res = await fetch("/api/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          webhook_url: first.webhook_url,
+          channel_name: first.name,
+          template: cfg.template,
+        }),
+      });
+      const out = await res.json();
+      document.getElementById("status").textContent = out.ok ? "測試通知已送出！" : "測試發送失敗，請檢查 Webhook";
+    }
+
+    loadConfig();
+  </script>
+</body>
+</html>
